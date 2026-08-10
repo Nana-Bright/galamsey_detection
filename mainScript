@@ -1,0 +1,709 @@
+# ==============================================================================
+# GALAMSEY DETECTION AND MONITORING PIPELINE
+# Wassa Amenfi East District, Ghana (2023-2025)
+#
+# Multi-sensor (Sentinel-1 SAR + Sentinel-2 optical) machine learning
+# classification, change detection, and spatial statistics for mapping and
+# monitoring illegal small-scale gold mining ("galamsey").
+#
+# Companion code for:
+#   [Author names]. [Year]. "Multi-Sensor Machine Learning and
+#   Spatial-Statistical Analysis of Illegal Small-Scale Mining (Galamsey)
+#   Dynamics in Wassa Amenfi East District, Ghana, 2023-2025."
+#
+# ------------------------------------------------------------------------------
+# PIPELINE STRUCTURE
+# ------------------------------------------------------------------------------
+#   0. Setup (packages, file paths)
+#   1. Reference data preparation (stratified sampling)
+#   2. Model training and evaluation (Random Forest, XGBoost, SVM)
+#   3. Pairwise McNemar's tests (classifier comparison)
+#   4. Feature importance and correlation analysis
+#   5. Independent accuracy validation
+#   6. Multi-temporal change detection (2023 vs 2025)
+#   7. Hotspot intensity mapping (new mining, kernel-density style)
+#   8. Getis-Ord Gi* local spatial statistics
+#   8b. Global Moran's I / Geary's C (fast approximation - matches manuscript)
+#   8c. Global Moran's I / Geary's C (formal spdep cross-check)
+#   9. Area trend visualisation
+#
+# ------------------------------------------------------------------------------
+# KNOWN LIMITATIONS
+# ------------------------------------------------------------------------------
+#   - Section 8b computes global Moran's I and Geary's C using a fast
+#     neighbourhood-correlation approximation (Pearson correlation between
+#     each pixel and its focal-window neighbour mean), NOT the formal
+#     spdep::moran.test()/geary.test() statistic. This is the exact method
+#     used to generate the values reported in the manuscript (I = 0.9048,
+#     C = 0.0937), so it is preserved here for reproducibility. Section 8c
+#     adds the formal spdep-based test as a cross-check, built on spatial
+#     weights consistent with the Getis-Ord Gi* analysis in Section 8 - run
+#     this before final submission and update the manuscript if the two
+#     methods disagree meaningfully, since the approximation does not report
+#     a significance test (z-score/p-value) the way the formal test does.
+#
+# ------------------------------------------------------------------------------
+# EXCLUDED FROM THIS PIPELINE
+# ------------------------------------------------------------------------------
+#   An earlier draft training script (1,200 samples, 75/25 split, no class
+#   imbalance handling) is superseded by the final approach below (612
+#   samples, 70/30 split, class-imbalance handling) and is deliberately
+#   excluded to avoid reproducing conflicting results. See repository history
+#   / archive folder if you want to keep the draft for reference only.
+# ==============================================================================
+
+
+# ==============================================================================
+# 0. SETUP
+# ==============================================================================
+
+required_packages <- c(
+  "terra", "sf", "caret", "randomForest", "xgboost", "e1071",
+  "dplyr", "ggplot2", "reshape2", "spdep", "scales"
+)
+
+missing_packages <- setdiff(required_packages, rownames(installed.packages()))
+if (length(missing_packages) > 0) {
+  install.packages(missing_packages)
+}
+
+library(terra)
+library(sf)
+library(caret)
+library(randomForest)
+library(xgboost)
+library(e1071)
+library(dplyr)
+library(ggplot2)
+library(reshape2)
+library(spdep)
+library(scales)
+
+# ---- File paths (edit these to match your local/repo structure) -----------
+data_dir   <- "data"      # raw and intermediate rasters/vectors
+output_dir <- "outputs"   # figures, tables, derived rasters
+
+if (!dir.exists(output_dir)) dir.create(output_dir, recursive = TRUE)
+
+# ---- Check required input files exist before running anything -------------
+# Gives a clear, actionable error instead of a cryptic low-level read failure
+# partway through the pipeline if data/ isn't set up as the README describes.
+required_files <- c(
+  "stack_2023.tif", "galamsey_2023_clipped.tif",
+  "galamsey_2023.tif", "galamsey_2025.tif", "galamsey_2025_clipped.tif",
+  "training_points.shp", "independent_validation_points.csv"
+)
+
+missing_files <- required_files[!file.exists(file.path(data_dir, required_files))]
+
+if (length(missing_files) > 0) {
+  stop(
+    "Missing required input file(s) in '", data_dir, "/':\n  - ",
+    paste(missing_files, collapse = "\n  - "),
+    "\n\nSee README.md for the expected data folder structure and where to ",
+    "obtain these files (GEE exports / corresponding author on request)."
+  )
+}
+
+cat("All required input files found in '", data_dir, "/'.\n\n", sep = "")
+
+band_names <- c("B2", "B3", "B4", "B8", "B11", "B12",
+                "NDVI", "NDWI", "NBR", "BSI", "VV", "VH", "VH_VV")
+
+set.seed(42)  # used consistently throughout for reproducibility
+
+
+# ==============================================================================
+# 1. REFERENCE DATA PREPARATION
+#    Stratified random sampling of the 2023 multi-sensor stack, guided by the
+#    2023 classified map, to build the training/test reference set.
+# ==============================================================================
+
+stack2023 <- rast(file.path(data_dir, "stack_2023.tif"))
+class2023 <- rast(file.path(data_dir, "galamsey_2023_clipped.tif"))
+
+names(stack2023) <- band_names
+names(class2023) <- "class"
+
+class2023 <- resample(class2023, stack2023, method = "near")
+
+mining_mask    <- ifel(class2023 == 1, 1, NA)
+nonmining_mask <- ifel(class2023 == 0, 1, NA)
+
+set.seed(42)
+pts_mining <- spatSample(mining_mask, size = 500, method = "random",
+                          na.rm = TRUE, as.points = TRUE)
+pts_nonmining <- spatSample(nonmining_mask, size = 500, method = "random",
+                             na.rm = TRUE, as.points = TRUE)
+
+cat("Mining points sampled:", length(pts_mining), "\n")
+cat("Non-mining points sampled:", length(pts_nonmining), "\n")
+
+pts <- rbind(pts_mining, pts_nonmining)
+
+vals_stack <- terra::extract(stack2023, pts, ID = FALSE)
+vals_class <- terra::extract(class2023, pts, ID = FALSE)
+
+samples_df <- as.data.frame(vals_stack)
+samples_df$class <- vals_class[, 1]
+samples_df <- na.omit(samples_df)
+samples_df$class <- as.factor(samples_df$class)
+
+cat("\nFinal reference sample size:", nrow(samples_df), "\n")
+print(table(samples_df$class))
+
+
+# ==============================================================================
+# 2. MODEL TRAINING AND EVALUATION
+#    Random Forest, XGBoost, and SVM classifiers trained on the reference
+#    sample (612 points; 70/30 train-test split; fixed seed = 42).
+# ==============================================================================
+
+feature_cols <- band_names
+
+x <- samples_df[, feature_cols]
+y <- samples_df$class
+
+set.seed(42)
+train_idx <- createDataPartition(y, p = 0.70, list = FALSE)
+
+x_train <- x[train_idx, ]
+x_test  <- x[-train_idx, ]
+y_train <- y[train_idx]
+y_test  <- y[-train_idx]
+
+cat("Training:", nrow(x_train), "| Test:", nrow(x_test), "\n")
+print(table(y_test))
+
+# ---- Random Forest (sampsize balanced to the minority class) --------------
+train_freq <- table(y_train)
+min_class  <- min(train_freq)
+samp       <- c(min_class, min_class)
+
+set.seed(42)
+model_rf <- randomForest(
+  x = x_train, y = y_train,
+  ntree = 200, mtry = 4,
+  importance = TRUE,
+  sampsize = samp
+)
+
+# ---- XGBoost (class-weighted for imbalance) --------------------------------
+dtrain <- xgb.DMatrix(data = as.matrix(x_train), label = as.numeric(y_train) - 1)
+dtest  <- xgb.DMatrix(data = as.matrix(x_test),  label = as.numeric(y_test) - 1)
+
+xgb_params <- list(
+  objective = "binary:logistic", eval_metric = "logloss",
+  max_depth = 6, eta = 0.08, subsample = 0.8, colsample_bytree = 0.8,
+  scale_pos_weight = 500 / 112   # majority:minority ratio from training data
+)
+
+set.seed(42)
+model_xgb <- xgb.train(
+  params = xgb_params, data = dtrain, nrounds = 200,
+  early_stopping_rounds = 20,
+  watchlist = list(train = dtrain, test = dtest),
+  verbose = 0
+)
+
+# ---- SVM (class-weighted for imbalance) ------------------------------------
+set.seed(42)
+model_svm <- svm(
+  x = x_train, y = y_train, kernel = "radial",
+  cost = 10, gamma = 0.1, probability = TRUE,
+  class.weights = c("0" = 1, "1" = 4)
+)
+
+# ---- Predictions -------------------------------------------------------------
+pred_rf  <- predict(model_rf, x_test)
+pred_xgb <- factor(ifelse(predict(model_xgb, dtest) > 0.5, 1, 0), levels = c(0, 1))
+pred_svm <- predict(model_svm, x_test)
+
+# ---- Accuracy metrics ---------------------------------------------------------
+report_metrics <- function(pred, obs, name) {
+  cm <- confusionMatrix(pred, obs, positive = "1")
+  cat("\n====================", name, "====================\n")
+  print(cm$table)
+  cat("Overall Accuracy :", round(cm$overall["Accuracy"], 4), "\n")
+  cat("Kappa            :", round(cm$overall["Kappa"], 4), "\n")
+  cat("Producer's Acc (Sensitivity/Recall):", round(cm$byClass["Sensitivity"], 4), "\n")
+  cat("User's Acc (Precision)             :", round(cm$byClass["Pos Pred Value"], 4), "\n")
+  cat("F1-score                           :", round(cm$byClass["F1"], 4), "\n")
+  return(cm)
+}
+
+cm_rf  <- report_metrics(pred_rf,  y_test, "Random Forest")
+cm_xgb <- report_metrics(pred_xgb, y_test, "XGBoost")
+cm_svm <- report_metrics(pred_svm, y_test, "SVM")
+
+accuracy_summary <- data.frame(
+  Model = c("Random Forest", "XGBoost", "SVM"),
+  Overall_Accuracy = c(cm_rf$overall["Accuracy"], cm_xgb$overall["Accuracy"], cm_svm$overall["Accuracy"]),
+  Kappa            = c(cm_rf$overall["Kappa"],    cm_xgb$overall["Kappa"],    cm_svm$overall["Kappa"])
+)
+print(accuracy_summary)
+write.csv(accuracy_summary, file.path(output_dir, "model_accuracy_summary.csv"), row.names = FALSE)
+
+
+# ==============================================================================
+# 3. PAIRWISE McNEMAR'S TESTS
+#    Formal statistical comparison of classifier accuracy (not just point
+#    estimates), used to test whether SVM/XGBoost are significantly better
+#    than Random Forest.
+# ==============================================================================
+
+truth_num    <- as.numeric(y_test) - 1
+pred_rf_num  <- as.numeric(pred_rf)  - 1
+pred_svm_num <- as.numeric(pred_svm) - 1
+pred_xgb_num <- as.numeric(as.character(pred_xgb))
+
+correct_rf  <- pred_rf_num  == truth_num
+correct_xgb <- pred_xgb_num == truth_num
+correct_svm <- pred_svm_num == truth_num
+
+cat("Sanity check - should match Overall Accuracy above:\n")
+cat("RF  :", round(mean(correct_rf), 4), "\n")
+cat("XGB :", round(mean(correct_xgb), 4), "\n")
+cat("SVM :", round(mean(correct_svm), 4), "\n\n")
+
+run_mcnemar <- function(correct_a, correct_b, name_a, name_b) {
+  tab <- table(
+    A = factor(correct_a, levels = c(TRUE, FALSE)),
+    B = factor(correct_b, levels = c(TRUE, FALSE))
+  )
+  cat("=======================================================\n")
+  cat(sprintf("%s vs %s\n", name_a, name_b))
+  cat("=======================================================\n")
+  print(tab)
+
+  b <- tab["TRUE", "FALSE"]
+  c_ <- tab["FALSE", "TRUE"]
+  cat(sprintf("\nDiscordant pairs: %s-right/%s-wrong = %d | %s-wrong/%s-right = %d\n",
+              name_a, name_b, b, name_a, name_b, c_))
+
+  result <- mcnemar.test(tab, correct = TRUE)
+  print(result)
+
+  if ((b + c_) < 25) {
+    cat("\nb + c < 25 -> exact binomial test is more reliable:\n")
+    print(binom.test(min(b, c_), b + c_, p = 0.5))
+  }
+  cat("\n")
+  return(result)
+}
+
+result_rf_xgb  <- run_mcnemar(correct_rf,  correct_xgb, "Random Forest", "XGBoost")
+result_rf_svm  <- run_mcnemar(correct_rf,  correct_svm, "Random Forest", "SVM")
+result_xgb_svm <- run_mcnemar(correct_xgb, correct_svm, "XGBoost", "SVM")
+
+mcnemar_summary <- data.frame(
+  Comparison  = c("RF vs XGBoost", "RF vs SVM", "XGBoost vs SVM"),
+  Chi_squared = round(c(result_rf_xgb$statistic, result_rf_svm$statistic, result_xgb_svm$statistic), 3),
+  p_value     = signif(c(result_rf_xgb$p.value, result_rf_svm$p.value, result_xgb_svm$p.value), 3)
+)
+mcnemar_summary$Significant_at_0.05 <- mcnemar_summary$p_value < 0.05
+
+print(mcnemar_summary, row.names = FALSE)
+write.csv(mcnemar_summary, file.path(output_dir, "mcnemar_summary.csv"), row.names = FALSE)
+
+
+# ==============================================================================
+# 4. FEATURE IMPORTANCE AND CORRELATION ANALYSIS
+#    Reproduces manuscript Figure 2 (RF feature importance), Figure 3 (full
+#    correlation matrix heatmap), and Figure 4 (top 15 Spearman correlations).
+# ==============================================================================
+
+train_pts <- st_read(file.path(data_dir, "training_points.shp"), quiet = TRUE)
+
+extracted_imp <- terra::extract(stack2023, vect(train_pts), ID = FALSE)
+samples_imp <- data.frame(extracted_imp, class = as.factor(train_pts$class))
+samples_imp <- na.omit(samples_imp)
+
+x_imp <- samples_imp[, band_names]
+y_imp <- samples_imp$class
+
+set.seed(42)
+model_rf_imp <- randomForest(x = x_imp, y = y_imp, ntree = 200, mtry = 4, importance = TRUE)
+
+imp <- as.data.frame(importance(model_rf_imp))
+imp$Feature <- rownames(imp)
+imp <- imp %>% arrange(desc(MeanDecreaseGini))
+
+p_importance <- ggplot(imp, aes(x = reorder(Feature, MeanDecreaseGini), y = MeanDecreaseGini)) +
+  geom_col(fill = "#2980B9", width = 0.7) +
+  coord_flip() +
+  labs(
+    title = "Feature Importance (Random Forest)",
+    subtitle = "Mean Decrease in Gini Index",
+    x = NULL, y = "Importance (Mean Decrease Gini)"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(plot.title = element_text(face = "bold", size = 14), panel.grid.minor = element_blank())
+
+print(p_importance)
+ggsave(file.path(output_dir, "figure2_feature_importance.png"), p_importance, width = 8, height = 6, dpi = 300)
+
+# ---- Top 15 strongest Spearman correlations (Figure 4) ---------------------
+cor_long <- melt(cor(samples_imp[, band_names], method = "spearman"))
+colnames(cor_long) <- c("Feature1", "Feature2", "Correlation")
+
+cor_long <- cor_long %>%
+  filter(Feature1 != Feature2) %>%
+  mutate(pair = paste(pmin(as.character(Feature1), as.character(Feature2)),
+                       pmax(as.character(Feature1), as.character(Feature2)), sep = " - ")) %>%
+  distinct(pair, .keep_all = TRUE) %>%
+  arrange(desc(abs(Correlation))) %>%
+  head(15)
+
+p_correlations <- ggplot(cor_long, aes(x = reorder(pair, Correlation), y = Correlation, fill = Correlation > 0)) +
+  geom_col(width = 0.7) +
+  scale_fill_manual(values = c("TRUE" = "#D73027", "FALSE" = "#4575B4"), guide = "none") +
+  coord_flip() +
+  geom_hline(yintercept = 0, linewidth = 0.4) +
+  labs(
+    title = "Top 15 Strongest Feature Correlations (Spearman)",
+    subtitle = "Positive (red) vs Negative (blue) relationships",
+    x = NULL, y = "Spearman Correlation Coefficient"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(plot.title = element_text(face = "bold"), panel.grid.minor = element_blank())
+
+print(p_correlations)
+ggsave(file.path(output_dir, "figure4_top_correlations.png"), p_correlations, width = 9, height = 6.5, dpi = 350)
+
+# ---- Full correlation matrix heatmap (Figure 3) -----------------------------
+# Reuses samples_imp built above rather than re-extracting from the stack.
+cor_matrix <- cor(samples_imp[, band_names], use = "complete.obs")
+cor_matrix_long <- melt(cor_matrix)
+colnames(cor_matrix_long) <- c("Feature1", "Feature2", "Correlation")
+
+p_correlation_matrix <- ggplot(cor_matrix_long, aes(x = Feature1, y = Feature2, fill = Correlation)) +
+  geom_tile(color = "white", linewidth = 0.4) +
+  scale_fill_gradient2(
+    low = "#2166AC", mid = "white", high = "#B2182B",
+    midpoint = 0, limits = c(-1, 1), name = "Corr"
+  ) +
+  labs(
+    title = "Feature Correlation Matrix",
+    subtitle = "Sentinel-1 and Sentinel-2 variables used for galamsey detection",
+    x = NULL, y = NULL
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1, size = 11),
+    axis.text.y = element_text(size = 11),
+    plot.title = element_text(face = "bold", size = 15),
+    plot.subtitle = element_text(size = 11, color = "grey30"),
+    panel.grid = element_blank(),
+    legend.position = "right"
+  ) +
+  coord_fixed()
+
+print(p_correlation_matrix)
+ggsave(file.path(output_dir, "figure3_correlation_matrix.png"), p_correlation_matrix, width = 9, height = 8, dpi = 350)
+ggsave(file.path(output_dir, "figure3_correlation_matrix.pdf"), p_correlation_matrix, width = 9, height = 8)
+
+
+# ==============================================================================
+# 5. INDEPENDENT ACCURACY VALIDATION
+#    Validates the primary Random Forest map against 300 points drawn
+#    independently of the classifier (basemap-verified, blind labelling).
+#    NOTE: this replaces the original draft script, which had two bugs -
+#    a column name mismatch ("truth_independent" vs "truth_label") and a
+#    numeric-vs-text class-label mismatch (predicted_class as 0/1/11 instead
+#    of "mining"/"non_mining") that produced an empty confusion matrix.
+# ==============================================================================
+
+val <- read.csv(file.path(data_dir, "independent_validation_points.csv"), stringsAsFactors = FALSE)
+
+cat("Rows before cleaning:", nrow(val), "\n")
+
+# Keep only rows with a valid binary prediction (drops any raster sampling
+# anomalies/no-data values, e.g. a stray code outside {0, 1}).
+val_clean <- val[val$predicted_class %in% c(0, 1), ]
+cat("Rows after excluding invalid predicted_class values:", nrow(val_clean), "\n")
+
+# Recode numeric predictions to text labels
+val_clean$predicted_class <- ifelse(val_clean$predicted_class == 1, "mining", "non_mining")
+
+# Fix any known labelling typos here (adjust as needed for your own data)
+val_clean$truth_label[val_clean$truth_label == "minng"] <- "mining"
+
+cm_independent <- confusionMatrix(
+  factor(val_clean$predicted_class, levels = c("mining", "non_mining")),
+  factor(val_clean$truth_label,     levels = c("mining", "non_mining")),
+  positive = "mining"
+)
+
+print(cm_independent)
+
+cat("\n--------------------------------------------------------------\n")
+cat("Overall Accuracy :", round(cm_independent$overall["Accuracy"], 4),
+    " (95% CI:", round(cm_independent$overall["AccuracyLower"], 4), "-",
+    round(cm_independent$overall["AccuracyUpper"], 4), ")\n")
+cat("Kappa            :", round(cm_independent$overall["Kappa"], 4), "\n")
+cat("Producer's Acc.  :", round(cm_independent$byClass["Sensitivity"], 4), "\n")
+cat("User's Acc.      :", round(cm_independent$byClass["Pos Pred Value"], 4), "\n")
+cat("F1-score         :", round(cm_independent$byClass["F1"], 4), "\n")
+cat("N validated      :", nrow(val_clean), "of", nrow(val), "sampled points\n")
+
+
+# ==============================================================================
+# 6. MULTI-TEMPORAL CHANGE DETECTION (2023 vs 2025)
+#    Classes: 0 = Persistent Non-mining, 1 = Persistent Mining,
+#             2 = New Mining (gain), 3 = Disappeared Mining (loss)
+# ==============================================================================
+
+r2023 <- rast(file.path(data_dir, "galamsey_2023.tif"))
+r2025 <- rast(file.path(data_dir, "galamsey_2025.tif"))
+
+r2025 <- resample(r2025, r2023, method = "near")
+
+change <- rast(r2023)
+values(change) <- 0
+
+change[r2023 == 1 & r2025 == 1] <- 1  # Persistent mining
+change[r2023 == 0 & r2025 == 1] <- 2  # New mining (gain)
+change[r2023 == 1 & r2025 == 0] <- 3  # Disappeared mining (loss)
+
+names(change) <- "change"
+plot(change, main = "Galamsey Change 2023-2025")
+
+pixel_area_ha <- 10 * 10 / 10000  # 10 m pixels
+
+freq_table <- freq(change)
+freq_table$area_ha <- freq_table$count * pixel_area_ha
+print(freq_table)
+
+change_summary <- data.frame(
+  Class = c("Persistent Non-mining", "Persistent Mining", "New Mining", "Disappeared Mining"),
+  Code  = c(0, 1, 2, 3),
+  Area_ha = sapply(0:3, function(v) freq_table$area_ha[freq_table$value == v])
+)
+print(change_summary)
+write.csv(change_summary, file.path(output_dir, "change_detection_summary.csv"), row.names = FALSE)
+
+writeRaster(change, file.path(output_dir, "galamsey_change_2023_2025.tif"), overwrite = TRUE)
+
+
+# ==============================================================================
+# 7. HOTSPOT INTENSITY MAPPING (new mining, kernel-density style)
+#    Produces the continuous intensity surface, then classifies it into
+#    Low / Medium / High intensity zones (manuscript Figure 10).
+#    NOTE: this is a descriptive intensity surface, distinct from the formal
+#    Getis-Ord Gi* inferential statistic computed in Section 8.
+# ==============================================================================
+
+# NOTE: previously referenced "galamsey_change_2023_2025_final.tif", which is
+# not produced anywhere in the pipeline - corrected to read directly from the
+# change raster written in Section 6 above.
+new_mining <- ifel(change == 2, 1, NA)
+
+hotspot <- focal(new_mining, w = 15, fun = "sum", na.policy = "omit", na.rm = TRUE)
+
+plot(hotspot, main = "Galamsey Hotspots - New Mining (2023-2025)",
+     col = hcl.colors(40, "Reds", rev = FALSE))
+
+writeRaster(hotspot, file.path(output_dir, "hotspot_new_mining_intensity.tif"), overwrite = TRUE)
+
+# ---- Classify into 3 intensity zones ----------------------------------------
+hotspot_breaks <- global(hotspot, fun = quantile, probs = c(0, 0.5, 0.8, 1), na.rm = TRUE)
+hotspot_breaks <- as.numeric(hotspot_breaks)
+
+hotspot_class <- classify(hotspot, rbind(
+  c(-Inf, hotspot_breaks[2], 1),           # Low
+  c(hotspot_breaks[2], hotspot_breaks[3], 2),  # Medium
+  c(hotspot_breaks[3], Inf, 3)             # High
+))
+
+levels(hotspot_class) <- data.frame(
+  value = 1:3,
+  class = c("Low intensity", "Medium intensity", "High intensity (Hotspot)")
+)
+
+plot(hotspot_class, main = "New Mining Hotspot Intensity (3 Classes)",
+     col = c("#FEE5D9", "#FCAE91", "#A50F15"))
+
+writeRaster(hotspot_class, file.path(output_dir, "hotspot_3class.tif"), overwrite = TRUE)
+
+
+# ==============================================================================
+# 8. GETIS-ORD Gi* LOCAL SPATIAL STATISTICS
+#    Formal inferential hotspot/coldspot analysis on the 2025 mining map,
+#    aggregated to ~80-100 m for computational feasibility.
+#    NOTE: the global Moran's I / Geary's C values reported in the manuscript
+#    are not computed here - see header notes.
+# ==============================================================================
+
+r2025_clip <- rast(file.path(data_dir, "galamsey_2025_clipped.tif"))
+mining <- ifel(r2025_clip == 1, 1, 0)
+
+mining_agg <- aggregate(mining, fact = 8, fun = "modal", na.rm = TRUE)
+
+pts_gi <- as.points(mining_agg, values = TRUE)
+pts_gi <- pts_gi[!is.na(pts_gi[[1]]), ]
+sf_pts <- st_as_sf(pts_gi)
+sf_pts$mining <- as.numeric(sf_pts[[1]])
+
+coords <- st_coordinates(sf_pts)
+nb <- knn2nb(knearneigh(coords, k = 5))
+lw <- nb2listw(nb, style = "B", zero.policy = TRUE)
+
+gi <- localG(sf_pts$mining, lw, zero.policy = TRUE)
+sf_pts$Gi <- as.numeric(gi)
+
+sf_pts$hotspot <- cut(
+  sf_pts$Gi,
+  breaks = c(-Inf, -2.58, -1.96, -1.65, 1.65, 1.96, 2.58, Inf),
+  labels = c(
+    "Cold spot 99%", "Cold spot 95%", "Cold spot 90%",
+    "Not significant",
+    "Hot spot 90%", "Hot spot 95%", "Hot spot 99%"
+  )
+)
+
+print(table(sf_pts$hotspot))
+
+plot(st_geometry(sf_pts), col = as.factor(sf_pts$hotspot), pch = 16, cex = 0.5,
+     main = "Getis-Ord Gi* Hotspots - Galamsey 2025")
+
+st_write(sf_pts, file.path(output_dir, "getis_ord_gi_hotspots.gpkg"), delete_dsn = TRUE)
+
+cat("Getis-Ord Gi* analysis completed.\n")
+
+
+# ==============================================================================
+# 8b. GLOBAL MORAN'S I / GEARY'S C (fast approximation)
+#     This is the exact method used to generate the values reported in the
+#     manuscript (Moran's I = 0.9048, Geary's C = 0.0937). It approximates
+#     Moran's I as the Pearson correlation between each pixel and its 3x3
+#     focal-window neighbour mean, and Geary's C from a simplified
+#     sum-of-squared-differences formula. NEITHER matches the standard
+#     spdep formula exactly, and neither reports a significance test
+#     (z-score / p-value). See Section 8c below for the formal cross-check
+#     - run it and compare before final submission.
+#     NOTE: reuses `mining` (the binary 2025 mining raster) already loaded
+#     in Section 8 above, rather than re-reading the file from disk.
+# ==============================================================================
+
+mining_agg_fast <- aggregate(mining, fact = 8, fun = "mean", na.rm = TRUE)
+
+neighbours <- focal(mining_agg_fast, w = matrix(1, 3, 3), fun = mean, na.rm = TRUE)
+
+vals_fast    <- values(mining_agg_fast)
+nb_vals_fast <- values(neighbours)
+valid_fast   <- complete.cases(cbind(vals_fast, nb_vals_fast))
+x_fast <- vals_fast[valid_fast]
+y_fast <- nb_vals_fast[valid_fast]
+
+moran_approx <- cor(x_fast, y_fast, use = "complete.obs")
+cat("===== FAST SPATIAL AUTOCORRELATION (approximation) =====\n")
+cat("Approximate Moran's I (pixel vs neighbours):", round(moran_approx, 4), "\n")
+
+if (moran_approx > 0.3) {
+  cat("Interpretation: Strong positive spatial clustering of galamsey\n")
+} else if (moran_approx > 0.1) {
+  cat("Interpretation: Moderate positive spatial clustering\n")
+} else {
+  cat("Interpretation: Weak spatial clustering\n")
+}
+
+diff_sq <- (x_fast - y_fast)^2
+geary_approx <- sum(diff_sq) / (2 * sum((x_fast - mean(x_fast))^2))
+
+cat("Approximate Geary's C:", round(geary_approx, 4), "\n")
+if (geary_approx < 0.8) {
+  cat("Interpretation: Strong positive spatial clustering\n")
+} else if (geary_approx < 1) {
+  cat("Interpretation: Moderate positive spatial clustering\n")
+} else {
+  cat("Interpretation: Weak or no spatial clustering\n")
+}
+
+
+# ==============================================================================
+# 8c. GLOBAL MORAN'S I / GEARY'S C (formal spdep cross-check)
+#     Uses the SAME point layer and k-nearest-neighbour spatial weights (k=5)
+#     already built for the Getis-Ord Gi* analysis in Section 8, so the
+#     global and local statistics are methodologically consistent. Produces
+#     a proper z-score and p-value, unlike the approximation in Section 8b.
+#     RECOMMENDED: run this and compare against the reported manuscript
+#     values before final submission.
+# ==============================================================================
+
+moran_formal <- moran.test(sf_pts$mining, lw, zero.policy = TRUE)
+geary_formal <- geary.test(sf_pts$mining, lw, zero.policy = TRUE)
+
+cat("\n===== FORMAL SPATIAL AUTOCORRELATION (spdep) =====\n")
+print(moran_formal)
+print(geary_formal)
+
+cat("\nComparison:\n")
+cat("Moran's I  - approximation:", round(moran_approx, 4),
+    "| formal spdep:", round(unname(moran_formal$estimate["Moran I statistic"]), 4), "\n")
+cat("Geary's C  - approximation:", round(geary_approx, 4),
+    "| formal spdep:", round(unname(geary_formal$estimate["Geary C statistic"]), 4), "\n")
+cat("If these differ meaningfully, update the manuscript's reported statistics\n")
+cat("and cite the formal test (with z-score and p-value) rather than the approximation.\n")
+
+
+# ==============================================================================
+# 9. AREA TREND VISUALISATION (manuscript Figure 5)
+# ==============================================================================
+
+areas <- data.frame(
+  Year = c(2023, 2024, 2025),
+  Area_ha = c(5443, 14973, 17614)
+)
+
+areas <- areas %>%
+  mutate(
+    Increase = Area_ha - lag(Area_ha),
+    Pct = round((Increase / lag(Area_ha)) * 100, 1),
+    Label = paste0(format(round(Area_ha), big.mark = ","), " ha")
+  )
+
+pct_labels <- data.frame(
+  Year = c(2023.5, 2024.5),
+  Area_ha = c((5443 + 14973) / 2, (14973 + 17614) / 2),
+  Pct_label = c("+175.1%", "+17.6%")
+)
+
+p_area_trend <- ggplot(areas, aes(x = Year, y = Area_ha)) +
+  geom_line(color = "#C0392B", linewidth = 1.3) +
+  geom_point(size = 4.5, color = "#C0392B") +
+  geom_text(aes(label = Label), vjust = -1.4, size = 4.1) +
+  geom_text(data = pct_labels, aes(x = Year, y = Area_ha, label = Pct_label),
+            color = "#27AE60", size = 4.5, fontface = "bold") +
+  scale_x_continuous(breaks = c(2023, 2024, 2025)) +
+  scale_y_continuous(limits = c(0, 21000), labels = scales::comma) +
+  labs(
+    title = "Expansion of Galamsey in Wassa Amenfi East District",
+    subtitle = "Detected mining area (2023-2025)",
+    x = NULL, y = "Mining Area (hectares)",
+    caption = "Source: Multi-sensor Random Forest (Sentinel-1 + Sentinel-2)"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    plot.title = element_text(face = "bold", size = 15),
+    plot.subtitle = element_text(color = "grey30"),
+    panel.grid.minor = element_blank()
+  )
+
+print(p_area_trend)
+ggsave(file.path(output_dir, "figure5_area_trend.png"), p_area_trend, width = 8.5, height = 5.5, dpi = 300)
+ggsave(file.path(output_dir, "figure5_area_trend.pdf"), p_area_trend, width = 8.5, height = 5.5)
+
+cat("\nPipeline completed. All outputs written to:", normalizePath(output_dir), "\n")
+
+# ==============================================================================
+# SESSION INFO (for reproducibility)
+#     randomForest, xgboost, and caret have all had behavior-affecting changes
+#     across versions historically. Logging this alongside your results lets
+#     anyone re-running the pipeline check whether a version mismatch could
+#     explain a discrepancy, rather than assuming the code itself is wrong.
+#     For stronger guarantees, consider adding an renv lockfile to this repo.
+# ==============================================================================
+
+writeLines(capture.output(sessionInfo()), file.path(output_dir, "session_info.txt"))
+cat("Session info written to:", file.path(output_dir, "session_info.txt"), "\n")
